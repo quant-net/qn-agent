@@ -38,12 +38,18 @@ class QuantnetAgent:
         self._startup_done = threading.Event()  # signals main thread when startup is complete
 
     async def handle_exit(self, sig: int, frame: Optional[FrameType]) -> None:
-        if self.should_exit:
+        if getattr(self, "_exiting", False) or self.should_exit:
             return  # idempotent — REPL sends SIGTERM; handle_exit may fire twice
-        self.should_exit = True
-        await self._sreg.stop()
-        if hasattr(self, "_link_mgr") and self._link_mgr is not None:
-            await self._link_mgr.stop()
+        self._exiting = True
+        try:
+            if hasattr(self, "node") and getattr(self.node, "local_task_manager", None) is not None:
+                await self.node.local_task_manager.stop()
+            if hasattr(self, "_link_mgr") and self._link_mgr is not None:
+                await self._link_mgr.stop()
+            if self._sreg is not None:
+                await self._sreg.stop()
+        finally:
+            self.should_exit = True
 
     def run(self) -> None:
         asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
@@ -141,6 +147,7 @@ class QuantnetAgent:
             hello_interval=self.config.link_hello_interval,
             hold_time=self.config.link_hold_time,
             node_status_fn=lambda: self.node.status,
+            hal=self.node.hal,
         )
         self.node.hal.link_mgr = self._link_mgr
         asyncio.create_task(self._link_mgr.start())
@@ -181,6 +188,10 @@ class QuantnetAgent:
 
     async def shutdown(self) -> None:
         log.info("Shutting down")
+        if hasattr(self, "node") and getattr(self.node, "hal", None) is not None:
+            sig_dev = self.node.hal.devs.get("signalmeasurement")
+            if sig_dev is not None and hasattr(sig_dev, "cleanUp"):
+                await sig_dev.cleanUp()
 
     def get_node(self, node_type):
         nodes_module = importlib.import_module("quantnet_agent.hal.node")
