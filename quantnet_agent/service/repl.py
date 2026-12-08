@@ -37,6 +37,7 @@ COMMANDS = [
     "logging console",
     "no logging console",
     "monitor",
+    "monitor link",
     "monitor probe",
     "help",
     "exit",
@@ -108,7 +109,7 @@ def _make_completer(table):
                 options = []
         elif parts[0] == "monitor":
             if n == 2:
-                options = _match(["probe"], word)
+                options = _match(["link", "probe"], word)
             else:
                 options = []
         elif parts[0] == "logging":
@@ -901,49 +902,66 @@ class AgentREPL:
             if mode == "probe":
                 self._render_probe_dashboard(stdscr, h, w, now, STATE_COLOR)
             else:
-                title = f" Link Adjacency Monitor ── {self._node_name} ── {now} "
-                self._safe_addstr(stdscr, 0, 0, title[: w - 1], curses.A_BOLD)
-                self._safe_addstr(stdscr, 1, 0, "─" * (w - 1))
-
-                # Header row
-                self._safe_addstr(
-                    stdscr, 2, 0, f"{'Neighbor':<44} {'State':<14} {'Last RX':<12}"[: w - 1], curses.A_BOLD
-                )
-                self._safe_addstr(stdscr, 3, 0, "─" * (w - 1))
-
-                entries = self._table.all()
-                row = 4
-                split = max(h - 10, row + 2)
-                for cid, entry in entries.items():
-                    if row >= split:
-                        break
-                    color = curses.color_pair(STATE_COLOR.get(entry.state, 0))
-                    line = f"{cid[:43]:<44} {entry.state:<14} {self._age(entry.last_hello_received):<12}"
-                    self._safe_addstr(stdscr, row, 0, line[: w - 1], color)
-                    row += 1
-
-                self._safe_addstr(stdscr, split, 0, "─" * (w - 1))
-                self._safe_addstr(stdscr, split + 1, 0, "Recent Events", curses.A_BOLD)
-
-                # Collect recent history from all entries
-                events = []
-                for cid, entry in entries.items():
-                    for ts, state in entry.history:
-                        events.append((ts, cid, state))
-                events.sort(key=lambda x: x[0], reverse=True)
-
-                for i, (ts, cid, state) in enumerate(events[: max(0, h - split - 4)]):
-                    color = curses.color_pair(STATE_COLOR.get(state, 0))
-                    short = cid.split(":")[-2] if ":" in cid else cid
-                    line = f"  {ts.strftime('%H:%M:%S')}  {short:<20} {state}"
-                    self._safe_addstr(stdscr, split + 2 + i, 0, line[: w - 1], color)
-
-                self._safe_addstr(stdscr, h - 2, 0, "─" * (w - 1))
-                footer = " p: probe view | r: trigger probes | q: back to prompt "
-                self._safe_addstr(stdscr, h - 1, 0, footer[: w - 1], curses.A_REVERSE)
+                self._render_link_dashboard(stdscr, h, w, now, STATE_COLOR)
 
             stdscr.refresh()
             time.sleep(0.5)
+
+    def _render_link_dashboard(self, stdscr, h: int, w: int, now: str, state_color: dict):
+        """Render live link adjacency status and recent outbound transitions in curses."""
+        title = f" Link Adjacency Monitor ── {self._node_name} ── {now} "
+        self._safe_addstr(stdscr, 0, 0, title[: w - 1], curses.A_BOLD)
+        self._safe_addstr(stdscr, 1, 0, "─" * (w - 1))
+
+        header = f"{'Link':<24} {'State':<14} {'Type':<11} {'Direction':<14} {'Last RX':<12}"
+        self._safe_addstr(stdscr, 2, 0, header[: w - 1], curses.A_BOLD)
+        self._safe_addstr(stdscr, 3, 0, "─" * (w - 1))
+
+        entries = self._table.all()
+        row = 4
+        split = max(h - 10, row + 2)
+        utc_now = datetime.utcnow()
+        for cid, entry in entries.items():
+            if row >= split:
+                break
+            link_type = "quantum" if entry.is_quantum else "classical"
+            if entry.direction == "out":
+                state = entry.state
+                direction = f"ch{entry.channel_id}→ch{entry.neighbor_channel_id}"
+                last_rx = "—"
+                color = curses.color_pair(state_color.get(entry.state, 0))
+            else:
+                state = "—"
+                direction = f"ch{entry.channel_id}←ch{entry.neighbor_channel_id}"
+                last_rx = self._age(entry.last_hello_received)
+                if entry.last_hello_received is None:
+                    color = curses.color_pair(4)
+                elif (utc_now - entry.last_hello_received).total_seconds() <= entry.hold_time:
+                    color = curses.color_pair(1)
+                else:
+                    color = curses.color_pair(3)
+            line = f"{cid[:23]:<24} {state:<14} {link_type:<11} {direction:<14} {last_rx:<12}"
+            self._safe_addstr(stdscr, row, 0, line[: w - 1], color)
+            row += 1
+
+        self._safe_addstr(stdscr, split, 0, "─" * (w - 1))
+        self._safe_addstr(stdscr, split + 1, 0, "Recent Events", curses.A_BOLD)
+
+        events = []
+        for cid, entry in entries.items():
+            if entry.direction == "out":
+                for ts, state in entry.history:
+                    events.append((ts, cid, state))
+        events.sort(key=lambda x: x[0], reverse=True)
+
+        for i, (ts, cid, state) in enumerate(events[: max(0, h - split - 4)]):
+            color = curses.color_pair(state_color.get(state, 0))
+            line = f"  {ts.strftime('%H:%M:%S')}  {cid[:20]:<20} {state}"
+            self._safe_addstr(stdscr, split + 2 + i, 0, line[: w - 1], color)
+
+        self._safe_addstr(stdscr, h - 2, 0, "─" * (w - 1))
+        footer = " p: probe view | r: trigger probes | q: back to prompt "
+        self._safe_addstr(stdscr, h - 1, 0, footer[: w - 1], curses.A_REVERSE)
 
     def _render_probe_dashboard(self, stdscr, h: int, w: int, now: str, state_color: dict):
         """Render live quantum probe telemetry and recent probe events in curses."""

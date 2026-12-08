@@ -54,7 +54,7 @@ class Register:
                 log.error(
                     f"Could not register configuration: {e}. retrying in {Constants.REGISTRATION_RETRY_INTERVAL} sec"
                 )
-            await asyncio.sleep(Constants.REGISTRATION_RETRY_INTERVAL)
+                await asyncio.sleep(Constants.REGISTRATION_RETRY_INTERVAL)
         asyncio.create_task(self._heartbeat())
 
     async def stop(self):
@@ -68,12 +68,17 @@ class Register:
         seq = 1
         while self.started:
             log.debug(f"Sending heartbeat, seq {seq}")
-            msg = monitor.MonitorEvent(rid=self._cid,
-                                       ts=datetime.now(timezone.utc).timestamp(),
-                                       eventType="agentHeartbeat",
-                                       value=seq)
-            await self._msgclient.publish("monitor", msg.as_dict())
-            seq += 1
+            msg = monitor.MonitorEvent(
+                rid=self._cid,
+                ts=datetime.now(timezone.utc).timestamp(),
+                eventType="agentHeartbeat",
+                value=seq,
+            )
+            try:
+                await self._msgclient.publish("monitor", msg.as_dict())
+                seq += 1
+            except Exception as e:
+                log.warning(f"Failed to publish heartbeat seq {seq}: {e}")
             await asyncio.sleep(Constants.HEARTBEAT_INTERVAL)
 
     async def update(self, conf):

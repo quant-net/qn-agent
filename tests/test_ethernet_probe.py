@@ -152,6 +152,74 @@ class TestVirtualLinkCreation:
         assert vlink_in.direction == "in"
         assert vlink_out.wavelength == 1550.0
 
+    def test_lbnl_ucb_all_nodes_channel_and_vlink_symmetry(self):
+        node_files = {
+            "LBNL-Q": "conf_lbnl-q.json",
+            "LBNL-SWITCH": "conf_lbnl-switch.json",
+            "LBNL-BSM": "conf_lbnl-bsm.json",
+            "LBNL-M": "conf_lbnl-m.json",
+            "UCB-Q": "conf_ucb-q.json",
+            "UCB-SWITCH": "conf_ucb-switch.json",
+            "UCB-BSM": "conf_ucb-bsm.json",
+            "UCB-M": "conf_ucb-m.json",
+        }
+        all_outbound = {}
+        all_inbound = {}
+        loaded_neighbors = {}
+
+        for cid, filename in node_files.items():
+            cfg_path = os.path.join(TOPOLOGY_DIR, filename)
+            mgr = LinkAdjacencyManager(
+                cid=cid,
+                node_config=cfg_path,
+                mqhost="localhost",
+                mqport=1883,
+                link_state_table=LinkStateTable(),
+            )
+            loaded_neighbors[cid] = mgr._load_neighbors()
+            parsed_cid, out_links, in_links = parse_virtual_links(
+                cfg_path, ip="127.0.0.1", base_port=16000
+            )
+            assert parsed_cid == cid
+            all_outbound[cid] = out_links
+            all_inbound[cid] = in_links
+
+        total_out = sum(len(v) for v in all_outbound.values())
+        total_in = sum(len(v) for v in all_inbound.values())
+        assert total_out == 18
+        assert total_in == 18
+
+        out_quantum = sum(
+            1 for v in all_outbound.values() for ep in v.values() if ep.ch_type.lower() == "quantum"
+        )
+        in_quantum = sum(
+            1 for v in all_inbound.values() for ep in v.values() if ep.ch_type.lower() == "quantum"
+        )
+        assert out_quantum == 9
+        assert in_quantum == 9
+
+        for src_cid, out_links in all_outbound.items():
+            for (_, _), out_ep in out_links.items():
+                peer_in = all_inbound[out_ep.dst_cid].get((src_cid, out_ep.src_ch))
+                assert peer_in is not None, f"Missing inbound vlink for {out_ep.vlink_id}"
+                assert peer_in.vlink_id == out_ep.vlink_id
+                assert peer_in.port == out_ep.port
+                assert peer_in.ch_type == out_ep.ch_type
+                assert peer_in.wavelength == out_ep.wavelength
+
+        sw_lbnl = {f"{nb['neighbor_cid']}:{nb['channel_id']}": nb for nb in loaded_neighbors["LBNL-SWITCH"]}
+        assert sw_lbnl["LBNL-Q:1"]["is_quantum"] is True
+        assert sw_lbnl["LBNL-Q:4"]["is_quantum"] is False
+
+        sw_ucb = {f"{nb['neighbor_cid']}:{nb['channel_id']}": nb for nb in loaded_neighbors["UCB-SWITCH"]}
+        assert sw_ucb["UCB-Q:1"]["is_quantum"] is True
+        assert sw_ucb["UCB-Q:4"]["is_quantum"] is False
+
+        ucb_bsm = {f"{nb['neighbor_cid']}:{nb['channel_id']}": nb for nb in loaded_neighbors["UCB-BSM"]}
+        assert "UCB-SWITCH:4" in ucb_bsm
+        assert ucb_bsm["UCB-SWITCH:4"]["neighbor_channel_id"] == "22"
+        assert ucb_bsm["UCB-SWITCH:4"]["is_quantum"] is True
+
     def test_direction_enforcement_between_lightsrc_and_signalmeasurement(self, tmp_path):
         async def _run():
             path_a, path_b = _write_pair_configs(tmp_path)
@@ -341,7 +409,7 @@ class TestEndToEndLinkProbeProcess:
                     hal=hal_a,
                 )
 
-                async def route_rpc(cmd, payload, topic):
+                async def route_rpc(cmd, payload, topic, **kwargs):
                     assert cmd == "link.probe"
                     assert topic == "link/NodeB"
                     msg = MagicMock()

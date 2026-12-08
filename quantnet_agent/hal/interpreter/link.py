@@ -2,7 +2,11 @@ import logging
 from datetime import datetime
 from quantnet_agent.hal.HAL import CMDInterpreter
 from quantnet_agent.hal.hwclasses import SignalMeasurement
-from quantnet_agent.hal.link_state_table import LINK_CONTROL_UP
+from quantnet_agent.hal.link_state_table import (
+    LINK_CONTROL_UP,
+    LINK_INIT,
+    LINK_QUANTUM_UP,
+)
 
 log = logging.getLogger(__name__)
 
@@ -269,6 +273,21 @@ class LinkInterpreter(CMDInterpreter):
                         log.info("LinkInterpreter: bilateral hello confirmed %s → CONTROL_UP", k)
                         table.record_transition(k, LINK_CONTROL_UP)
                         table.update(k, init_since=None)
+            elif any(
+                e.neighbor_cid == neighbor_cid and e.direction == "in"
+                for e in table.all().values()
+            ):
+                # 1-WayReceived: peer sent hello without us in seen_neighbors,
+                # so demote outbound UP entries back to INIT.
+                for k, e in table.all().items():
+                    if (
+                        e.neighbor_cid == neighbor_cid
+                        and e.direction == "out"
+                        and e.state in (LINK_CONTROL_UP, LINK_QUANTUM_UP)
+                    ):
+                        log.info("LinkInterpreter: 1-way hello from %s, demoting %s → INIT", neighbor_cid, k)
+                        table.record_transition(k, LINK_INIT)
+                        table.update(k, init_since=now)
 
         return models.link_adjacency.linkHelloResponse(status="ok", ready=self._is_local_ready())
 

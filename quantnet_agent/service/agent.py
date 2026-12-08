@@ -150,12 +150,17 @@ class QuantnetAgent:
             hal=self.node.hal,
         )
         self.node.hal.link_mgr = self._link_mgr
-        asyncio.create_task(self._link_mgr.start())
 
         self._sreg = Register(
             self.config.cid, self.config.node_file, self.config.mq_broker_host, self.config.mq_broker_port,
             self.node._msgclient
         )
+
+        await self.scheduler.start()
+        await self.node.start()
+        self.started = True
+
+        asyncio.create_task(self._link_mgr.start())
         asyncio.create_task(self._sreg.start())
 
         # Watch for registration and set link manager's registered flag
@@ -165,10 +170,6 @@ class QuantnetAgent:
             self._link_mgr.registered = True
 
         asyncio.create_task(_watch_registration())
-
-        await self.scheduler.start()
-        await self.node.start()
-        self.started = True
 
         # Build REPL object so main thread can call run_sync() after startup_done is set.
         if not self.config.no_repl:

@@ -33,10 +33,11 @@ class LinkAdjacencyManager:
         mqhost: str,
         mqport: int,
         link_state_table: LinkStateTable,
-        hello_interval: int = 10,
-        hold_time: int = 30,
+        hello_interval: int = Constants.DEFAULT_LINK_HELLO_INTERVAL,
+        hold_time: int = Constants.DEFAULT_LINK_HOLD_TIME,
         node_status_fn=None,
         hal=None,
+        rpc_timeout: float = Constants.DEFAULT_LINK_RPC_TIMEOUT,
     ):
         self._cid = cid
         self._node_config = node_config
@@ -45,6 +46,7 @@ class LinkAdjacencyManager:
         self._table = link_state_table
         self.hello_interval = hello_interval
         self.hold_time = hold_time
+        self.rpc_timeout = rpc_timeout
         self.is_started = False
         self.registered = False
         self._node_status_fn = node_status_fn
@@ -172,6 +174,14 @@ class LinkAdjacencyManager:
                     init_since=None,
                     neighbor_ready=(self._node_status_fn is None),
                 )
+                for in_key, in_entry in self._table.all().items():
+                    if (
+                        in_entry.direction == "in"
+                        and in_entry.neighbor_cid == entry.neighbor_cid
+                        and in_entry.last_hello_received is not None
+                        and (now - in_entry.last_hello_received).total_seconds() > in_entry.hold_time
+                    ):
+                        self._table.update(in_key, last_hello_received=None)
                 self._publish_state_update(key, entry, LINK_DOWN)
 
     def _publish_state_update(
@@ -254,9 +264,11 @@ class LinkAdjacencyManager:
             return
         if entry.direction == "in":
             return  # Inbound channels are passive — never send hellos
+        now_seen = datetime.utcnow()
         seen = [
             k for k, e in self._table.all().items()
             if e.last_hello_received is not None
+            and (now_seen - e.last_hello_received).total_seconds() <= e.hold_time
         ]
         try:
             payload = {
@@ -272,7 +284,10 @@ class LinkAdjacencyManager:
             }
             t0 = time.monotonic()
             resp = await self._client.call(
-                "link.hello", payload, topic=f"{LINK_TOPIC}/{entry.neighbor_cid}"
+                "link.hello",
+                payload,
+                timeout=self.rpc_timeout,
+                topic=f"{LINK_TOPIC}/{entry.neighbor_cid}",
             )
             rtt_ms = round((time.monotonic() - t0) * 1000.0, 2)
             resp = json.loads(resp) if isinstance(resp, (str, bytes)) else resp
@@ -357,6 +372,7 @@ class LinkAdjacencyManager:
                     self._table.record_transition(key, LINK_CONTROL_UP)
                     self._publish_state_update(key, entry, LINK_CONTROL_UP)
             return
+        tasks = []
         for key, entry in self._table.all().items():
             if entry.direction == "in":
                 continue  # Inbound channels are passive
@@ -376,6 +392,9 @@ class LinkAdjacencyManager:
                     self._table.record_transition(key, LINK_CONTROL_UP)
                     self._publish_state_update(key, entry, LINK_CONTROL_UP)
                 continue
+            tasks.append((key, entry))
+
+        async def _probe_one(key: str, entry: LinkEntry) -> None:
             if entry.switch_in_path and entry.switch_cid:
                 ok = await self._check_switch(entry.switch_cid, entry.channel_id, entry.neighbor_channel_id)
                 if not ok:
@@ -383,8 +402,11 @@ class LinkAdjacencyManager:
                     if entry.state == LINK_QUANTUM_UP:
                         self._table.record_transition(key, LINK_CONTROL_UP)
                         self._publish_state_update(key, entry, LINK_CONTROL_UP)
-                    continue
+                    return
             await self._send_probe(key, entry)
+
+        if tasks:
+            await asyncio.gather(*(_probe_one(k, e) for k, e in tasks))
 
     async def _check_switch(self, switch_cid: str, src_ch: str, dst_ch: str) -> bool:
         try:
@@ -393,7 +415,10 @@ class LinkAdjacencyManager:
                 "dst_channel": dst_ch,
             }
             resp = await self._client.call(
-                "link.switchPortCheck", payload, topic=f"{LINK_TOPIC}/{switch_cid}"
+                "link.switchPortCheck",
+                payload,
+                timeout=self.rpc_timeout,
+                topic=f"{LINK_TOPIC}/{switch_cid}",
             )
             resp = json.loads(resp) if isinstance(resp, (str, bytes)) else resp
             return resp.get("status") == "ok"
@@ -486,7 +511,10 @@ class LinkAdjacencyManager:
                 "probe_id": probe_id,
             }
             resp = await self._client.call(
-                "link.probe", payload, topic=f"{LINK_TOPIC}/{entry.neighbor_cid}"
+                "link.probe",
+                payload,
+                timeout=self.rpc_timeout,
+                topic=f"{LINK_TOPIC}/{entry.neighbor_cid}",
             )
             resp = json.loads(resp) if isinstance(resp, (str, bytes)) else resp
             remote_data = (
@@ -575,13 +603,20 @@ class LinkAdjacencyManager:
 
     async def _hello_loop(self) -> None:
         while self.is_started:
+            tick_start = time.monotonic()
             keys = list(self._table.all().keys())
-            for k in keys:
-                await self._send_hello(k)
+            if keys:
+                await asyncio.gather(*(self._send_hello(k) for k in keys))
             self._check_hold_timers()
             await self._probe_if_ready()
             self._publish_pending_updates()
-            await asyncio.sleep(self.hello_interval)
+            elapsed = time.monotonic() - tick_start
+            await asyncio.sleep(max(0.0, self.hello_interval - elapsed))
+
+    async def _hold_timer_loop(self) -> None:
+        while self.is_started:
+            self._check_hold_timers()
+            await asyncio.sleep(Constants.LINK_HOLD_CHECK_INTERVAL)
 
     async def start(self) -> None:
         self._neighbors = self._load_neighbors()
@@ -595,6 +630,7 @@ class LinkAdjacencyManager:
         self.is_started = True
         log.info("LinkAdjacencyManager started, %d link(s)", len(self._neighbors))
         asyncio.create_task(self._hello_loop())
+        asyncio.create_task(self._hold_timer_loop())
 
     async def stop(self) -> None:
         self.is_started = False

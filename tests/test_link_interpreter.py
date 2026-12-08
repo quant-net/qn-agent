@@ -314,3 +314,32 @@ def test_handle_probe_defers_when_local_node_not_ready():
     msg.payload.channel_id = "1"
     result = asyncio.run(interp.handle_probe(msg))
     assert str(result.status) == "not_ready"
+
+
+def test_handle_hello_one_way_demotes_control_up_to_init():
+    """If a live neighbor sends a hello without our CID in seen_neighbors,
+    outbound CONTROL_UP entries must demote back to INIT."""
+    hal = make_hal("OpticalSwitch")
+    hal._config.cid = MY_CID
+    outbound_key = link_key(SRC, "2")
+    inbound_key = link_key(SRC, "1")
+    hal.link_state_table.add(
+        outbound_key,
+        make_entry(LINK_CONTROL_UP, neighbor_cid=SRC, channel_id="2", neighbor_channel_id="2", direction="out"),
+    )
+    hal.link_state_table.add(
+        inbound_key,
+        make_entry(LINK_DOWN, neighbor_cid=SRC, channel_id="1", neighbor_channel_id="1", direction="in"),
+    )
+    interp = LinkInterpreter(hal)
+
+    msg = MagicMock()
+    msg.payload.src_cid = SRC
+    msg.payload.neighbor_channel_id = "1"
+    msg.payload.seen_neighbors = []
+    msg.payload.ready = True
+
+    asyncio.run(interp.handle_hello(msg))
+    out_entry = hal.link_state_table.get(outbound_key)
+    assert out_entry.state == LINK_INIT
+    assert out_entry.init_since is not None
