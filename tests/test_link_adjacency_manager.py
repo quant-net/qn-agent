@@ -681,3 +681,177 @@ def test_quantum_probe_waits_until_both_nodes_are_ready():
     asyncio.run(mgr._probe_if_ready())
     mgr._client.call.assert_awaited_once()
     assert table.get(KEY).state == LINK_QUANTUM_UP
+
+
+def test_hello_loop_dispatches_hellos_concurrently():
+    """_hello_loop must send hellos concurrently so offline neighbors do not
+    block live neighbors across multiple RPC timeouts."""
+    import time
+
+    channels = [
+        {
+            "ID": str(i),
+            "type": "classic_comm",
+            "direction": "out",
+            "neighbor": {"systemRef": f"PEER-{i}", "channelRef": "1"},
+        }
+        for i in range(1, 8)
+    ]
+    mgr, table, cfg = make_manager(hello_interval=0, hold_time=30, channels=channels)
+    mgr._neighbors = mgr._load_neighbors()
+    mgr._init_table()
+    os.unlink(cfg)
+
+    async def slow_or_ok_call(cmd, payload, topic, **kwargs):
+        if payload["dst_cid"] == "PEER-7":
+            mgr.is_started = False
+            return {"status": "ok", "ready": True}
+        await asyncio.sleep(0.15)
+        raise TimeoutError("simulated RPC timeout")
+
+    mgr._client.call = slow_or_ok_call
+    mgr.is_started = True
+
+    t0 = time.monotonic()
+    asyncio.run(mgr._hello_loop())
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.45
+    assert table.get(link_key("PEER-7", "7")).state == LINK_CONTROL_UP
+
+
+def test_seen_neighbors_excludes_expired_inbound_hellos():
+    """_send_hello should include fresh inbound entries in seen_neighbors and omit
+    entries whose last_hello_received is older than hold_time."""
+    from unittest.mock import AsyncMock
+
+    channels = [
+        {
+            "ID": "1",
+            "type": "quantum",
+            "direction": "out",
+            "neighbor": {"systemRef": "PEER-LIVE", "channelRef": "1"},
+        },
+        {
+            "ID": "2",
+            "type": "classic_clk",
+            "direction": "in",
+            "neighbor": {"systemRef": "PEER-LIVE", "channelRef": "2"},
+        },
+        {
+            "ID": "3",
+            "type": "classic_clk",
+            "direction": "in",
+            "neighbor": {"systemRef": "PEER-STALE", "channelRef": "3"},
+        },
+    ]
+    mgr, table, cfg = make_manager(hold_time=30, channels=channels)
+    mgr._neighbors = mgr._load_neighbors()
+    mgr._init_table()
+    os.unlink(cfg)
+
+    now = datetime.utcnow()
+    live_in_key = link_key("PEER-LIVE", "2")
+    stale_in_key = link_key("PEER-STALE", "3")
+    table.update(live_in_key, last_hello_received=now - timedelta(seconds=5))
+    table.update(stale_in_key, last_hello_received=now - timedelta(seconds=60))
+
+    mgr._client.call = AsyncMock(return_value={"status": "ok", "ready": True})
+    asyncio.run(mgr._send_hello(link_key("PEER-LIVE", "1")))
+
+    sent_payload = mgr._client.call.call_args[0][1]
+    assert live_in_key in sent_payload["seen_neighbors"]
+    assert stale_in_key not in sent_payload["seen_neighbors"]
+
+
+def test_default_intervals_and_rpc_timeout():
+    """LinkAdjacencyManager defaults use 5s hello, 15s hold, and 2.0s RPC timeout."""
+    from unittest.mock import AsyncMock
+
+    table = LinkStateTable()
+    cfg_path = make_node_config()
+    mgr = LinkAdjacencyManager(
+        cid=MY_CID,
+        node_config=cfg_path,
+        mqhost="localhost",
+        mqport=1883,
+        link_state_table=table,
+    )
+    mgr._neighbors = mgr._load_neighbors()
+    mgr._init_table()
+    os.unlink(cfg_path)
+
+    assert mgr.hello_interval == 5
+    assert mgr.hold_time == 15
+    assert mgr.rpc_timeout == 2.0
+
+    mgr._client.call = AsyncMock(return_value={"status": "ok", "ready": True})
+    asyncio.run(mgr._send_hello(KEY))
+    assert mgr._client.call.call_args.kwargs.get("timeout") == 2.0
+
+
+def test_hello_loop_cadence_compensates_elapsed_work():
+    """_hello_loop sleeps max(0, hello_interval - elapsed) rather than full hello_interval."""
+    from unittest.mock import patch
+
+    mgr, table, cfg = make_manager(hello_interval=1, hold_time=15)
+    mgr._neighbors = mgr._load_neighbors()
+    mgr._init_table()
+    os.unlink(cfg)
+
+    real_sleep = asyncio.sleep
+    sleeps = []
+
+    async def slow_hello(cmd, payload, topic, **kwargs):
+        await real_sleep(0.15)
+        mgr.is_started = False
+        return {"status": "ok", "ready": True}
+
+    async def capture_sleep(delay, *args, **kwargs):
+        sleeps.append(delay)
+
+    mgr._client.call = slow_hello
+    mgr.is_started = True
+
+    with patch("quantnet_agent.service.link_adjacency.asyncio.sleep", side_effect=capture_sleep):
+        asyncio.run(mgr._hello_loop())
+
+    assert len(sleeps) == 1
+    assert 0.0 < sleeps[0] <= 0.90
+
+
+def test_probe_if_ready_dispatches_probes_concurrently():
+    """_probe_if_ready probes all ready outbound quantum links concurrently."""
+    import time
+
+    channels = [
+        {
+            "ID": str(i),
+            "type": "quantum",
+            "direction": "out",
+            "neighbor": {"systemRef": f"PEER-{i}", "channelRef": "1"},
+        }
+        for i in range(1, 5)
+    ]
+    mgr, table, cfg = make_manager(hello_interval=5, hold_time=15, channels=channels)
+    mgr._neighbors = mgr._load_neighbors()
+    mgr._init_table()
+    os.unlink(cfg)
+
+    for k in table.all():
+        table.record_transition(k, LINK_CONTROL_UP)
+        table.update(k, neighbor_ready=True)
+
+    async def slow_probe(cmd, payload, topic, **kwargs):
+        await asyncio.sleep(0.15)
+        return {"status": "ok", "data": {"detected": True, "counts": 1, "tof": 0.001, "rx_count": 1}}
+
+    mgr._client.call = slow_probe
+
+    t0 = time.monotonic()
+    asyncio.run(mgr._probe_if_ready())
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.35
+    for k in table.all():
+        assert table.get(k).state == LINK_QUANTUM_UP

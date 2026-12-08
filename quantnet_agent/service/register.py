@@ -54,7 +54,7 @@ class Register:
                 log.error(
                     f"Could not register configuration: {e}. retrying in {Constants.REGISTRATION_RETRY_INTERVAL} sec"
                 )
-            await asyncio.sleep(Constants.REGISTRATION_RETRY_INTERVAL)
+                await asyncio.sleep(Constants.REGISTRATION_RETRY_INTERVAL)
         asyncio.create_task(self._heartbeat())
 
     async def stop(self):

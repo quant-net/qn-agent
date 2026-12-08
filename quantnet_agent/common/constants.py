@@ -16,10 +16,12 @@ class Constants:
         os.path.dirname(quantnet_agent.__file__), "hal/interpreter/calibration_interpreter.py"
     )
     DEFAULT_TASK_NS = "quantnet_agent.task"
-    HEARTBEAT_INTERVAL = 10
-    REGISTRATION_RETRY_INTERVAL = 10
-    DEFAULT_LINK_HELLO_INTERVAL = 10
-    DEFAULT_LINK_HOLD_TIME = 30
+    HEARTBEAT_INTERVAL = 5
+    REGISTRATION_RETRY_INTERVAL = 5
+    DEFAULT_LINK_HELLO_INTERVAL = 5
+    DEFAULT_LINK_HOLD_TIME = 15
+    DEFAULT_LINK_RPC_TIMEOUT = 2.0
+    LINK_HOLD_CHECK_INTERVAL = 1.0
     LINK_TOPIC_PREFIX = "link"  # MQTT topic prefix for agent-to-agent link adjacency traffic
     MAX_TIMESLOTS = 20000
     SLOTSIZE = timedelta(milliseconds=100)
