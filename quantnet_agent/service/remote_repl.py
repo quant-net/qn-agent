@@ -210,11 +210,21 @@ class RemoteREPL:
         self._neighbor_cids = list(links.keys())
         self._setup_readline()
 
-        print(f"\n{'Link':<35} {'State':<14} {'Last RX'}")
-        print("-" * 65)
+        print(f"\n{'Link':<35} {'State':<14} {'Type':<11} {'Direction':<17} {'Last RX'}")
+        print("-" * 90)
         for key, info in links.items():
-            last_rx = self._format_age(info.get("last_hello_received"))
-            print(f"{key:<35} {info['state']:<14} {last_rx}")
+            link_type = "quantum" if info.get("is_quantum") else "classical"
+            ch = info.get("channel_id", "?")
+            nb_ch = info.get("neighbor_channel_id", "?")
+            if info.get("direction", "out") == "out":
+                state = info.get("state", "?")
+                direction = f"ch{ch}→ch{nb_ch}"
+                last_rx = "—"
+            else:
+                state = "—"
+                direction = f"ch{ch}←ch{nb_ch}"
+                last_rx = self._format_age(info.get("last_hello_received"))
+            print(f"{key:<35} {state:<14} {link_type:<11} {direction:<17} {last_rx}")
         print()
 
     async def _cmd_show_detail(self, target):
@@ -223,19 +233,31 @@ class RemoteREPL:
             print(f"Error: {resp.get('data', {}).get('message', 'unknown')}")
             return
         data = resp.get("data", {})
+        ch = data.get("channel_id", "?")
+        nb_ch = data.get("neighbor_channel_id", "?")
+        link_type = "quantum" if data.get("is_quantum") else "classical"
+        direction_val = data.get("direction", "out")
         print(f"\nLink: {data.get('key', target)}")
-        print(f"  State:               {data.get('state')}")
+        if direction_val == "out":
+            print(f"  State:               {data.get('state')}")
         print(f"  Neighbor:            {data.get('neighbor')}")
-        print(f"  Channel:             {data.get('channel_id')} → {data.get('neighbor_channel_id')}")
-        print(f"  Switch in path:      {data.get('switch_in_path')}")
-        print(f"  Hold time:           {data.get('hold_time')}s")
-        print(f"  Last hello RX:       {self._format_age(data.get('last_hello_received'))}")
-        print(f"  Last hello TX:       {self._format_age(data.get('last_hello_sent'))}")
-        history = data.get("history", [])
-        if history:
-            print("  Recent transitions:")
-            for h in history[-10:]:
-                print(f"    {h['timestamp']}  {h['state']}")
+        if direction_val == "out":
+            print(f"  Direction:           ch {ch} (TX) → ch {nb_ch} (RX)")
+        else:
+            print(f"  Direction:           ch {ch} (RX) ← ch {nb_ch} (TX)")
+        print(f"  Link type:           {link_type}")
+        if direction_val == "out":
+            print(f"  Switch in path:      {data.get('switch_in_path')}")
+            print(f"  Hold time:           {data.get('hold_time')}s")
+            print(f"  Last hello RX:       {self._format_age(data.get('last_hello_received'))}")
+            print(f"  Last hello TX:       {self._format_age(data.get('last_hello_sent'))}")
+            history = data.get("history", [])
+            if history:
+                print("  Recent transitions:")
+                for h in history[-10:]:
+                    print(f"    {h['timestamp']}  {h['state']}")
+        else:
+            print(f"  Last hello RX:       {self._format_age(data.get('last_hello_received'))}")
         print()
 
     async def _cmd_connect(self, target):
@@ -315,17 +337,37 @@ class RemoteREPL:
             stdscr.addstr(0, 0, title[:w - 1], curses.A_BOLD)
             stdscr.addstr(1, 0, "─" * (w - 1))
 
-            stdscr.addstr(2, 0, f"{'Neighbor':<44} {'State':<14} {'Last RX':<12}", curses.A_BOLD)
+            header = f"{'Link':<24} {'State':<14} {'Type':<11} {'Direction':<14} {'Last RX':<12}"
+            stdscr.addstr(2, 0, header[:w - 1], curses.A_BOLD)
             stdscr.addstr(3, 0, "─" * (w - 1))
 
             row = 4
+            utc_now = datetime.utcnow()
             for cid, info in links.items():
                 if row >= h - 3:
                     break
-                state = info.get("state", "?")
-                color = curses.color_pair(STATE_COLOR.get(state, 0))
-                last_rx = self._format_age(info.get("last_hello_received"))
-                line = f"{cid[:43]:<44} {state:<14} {last_rx:<12}"
+                link_type = "quantum" if info.get("is_quantum") else "classical"
+                ch = info.get("channel_id", "?")
+                nb_ch = info.get("neighbor_channel_id", "?")
+                if info.get("direction", "out") == "out":
+                    state = info.get("state", "?")
+                    direction = f"ch{ch}→ch{nb_ch}"
+                    last_rx = "—"
+                    color = curses.color_pair(STATE_COLOR.get(state, 0))
+                else:
+                    state = "—"
+                    direction = f"ch{ch}←ch{nb_ch}"
+                    raw_rx = info.get("last_hello_received")
+                    last_rx = self._format_age(raw_rx)
+                    color = curses.color_pair(4)
+                    if raw_rx is not None:
+                        try:
+                            age_s = (utc_now - datetime.fromisoformat(raw_rx)).total_seconds()
+                            hold_time = info.get("hold_time", 15)
+                            color = curses.color_pair(1 if age_s <= hold_time else 3)
+                        except (ValueError, TypeError):
+                            color = curses.color_pair(4)
+                line = f"{cid[:23]:<24} {state:<14} {link_type:<11} {direction:<14} {last_rx:<12}"
                 stdscr.addstr(row, 0, line[:w - 1], color)
                 row += 1
 
